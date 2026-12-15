@@ -609,10 +609,15 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     if previous == key {
         return;
     }
+    // Tangent (G1) and Curvature (G2) in the Continuity row are one round at two continuities:
+    // they share one size, so it stays when the continuity changes (#33155). Every other type
+    // keeps its own size.
+    let draft_key = |i: usize, key: &str| if matches!(i, FILLET_CONSTANT | FILLET_CURVATURE) { "constant".to_owned() } else { key.to_owned() };
+    let (left, chosen) = (draft_key(prior, previous), draft_key(index, key));
     let drafts = extra.entry("_fillet_size_drafts").or_insert_with(|| json!({}));
     if let Some(drafts) = drafts.as_object_mut() {
-        drafts.insert((*previous).into(), json!(radius));
-        *radius = drafts.get(*key).and_then(Value::as_str).unwrap_or(initial).to_owned();
+        drafts.insert(left, json!(radius));
+        *radius = drafts.get(&chosen).and_then(Value::as_str).unwrap_or(initial).to_owned();
     }
     if index == 0 {
         extra.remove("type");
@@ -3783,6 +3788,47 @@ mod tests {
         choose_fillet_type(&mut extra, 1, &mut size, "1 mm");
         assert_eq!(size, "chord");
         assert!(!fillet_option_applies(&extra, "_fillet_size_drafts"));
+    }
+
+    /// Tangent (G1) and Curvature (G2) are one round: switching the Continuity keeps the size typed
+    /// at either, and another type and back brings back the round's last size (#33155).
+    #[test]
+    fn fillet_continuity_switches_keep_the_round_size() {
+        let mut extra = serde_json::Map::new();
+        let mut size = "6 mm".to_owned();
+        choose_fillet_type(&mut extra, FILLET_CURVATURE, &mut size, "2 mm");
+        assert_eq!(size, "6 mm");
+        size = "7 mm".into();
+        choose_fillet_type(&mut extra, FILLET_CONSTANT, &mut size, "2 mm");
+        assert_eq!(size, "7 mm");
+        choose_fillet_type(&mut extra, FILLET_CURVATURE, &mut size, "2 mm");
+        size = "8 mm".into();
+        choose_fillet_type(&mut extra, 1, &mut size, "2 mm");
+        assert_eq!(size, "2 mm", "Chord length keeps its own size");
+        choose_fillet_type(&mut extra, FILLET_CONSTANT, &mut size, "2 mm");
+        assert_eq!(size, "8 mm");
+    }
+
+    /// Editing a 6 mm fillet and switching its Continuity to Curvature (G2) and back sends 6 mm
+    /// each time, not the 2 mm a new fillet starts at (#33155).
+    #[test]
+    fn editing_a_fillet_keeps_its_radius_through_continuity_switches() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.app.run("solid.box", json!({"length": 80, "width": 50, "height": 8})).unwrap();
+        h.app.run("solid.fillet", json!({"edges": [[0, 0, 4]], "radius": "6 mm", "tangent_chain": false})).unwrap();
+        let saved = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(saved);
+        h.frames(4);
+        let radius = redefined(&h)["radius"].clone();
+        assert_eq!(h.app.session.doc.eval(radius.as_str().unwrap(), solidcraft_engine::doc::expr::Kind::Length).unwrap(), 6.0, "{radius}");
+        choose(&mut h, "Continuity", "Curvature (G2)");
+        let p = redefined(&h);
+        assert_eq!((p["type"].clone(), p["radius"].clone()), (json!("curvature"), radius.clone()), "{p}");
+        choose(&mut h, "Continuity", "Tangent (G1)");
+        let p = redefined(&h);
+        assert!(p.get("type").is_none_or(|t| t == "constant"), "{p}");
+        assert_eq!(p["radius"], radius, "{p}");
     }
 
     /// The three edges of the sample's corner at (10, 0, 5): top front, top right and upright.
