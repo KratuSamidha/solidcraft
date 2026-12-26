@@ -544,15 +544,15 @@ fn only_values_and_poses_changed(before: &Document, after: &Document) -> bool {
         && before.assembly.joints.iter().zip(&after.assembly.joints).all(|(a, b)| joint_matches_except_values(a, b))
 }
 
-/// Occurrence ids whose world placement changed between `before` and `after`.
-fn moved_occurrence_set(before: &Document, after: &Document) -> std::collections::HashSet<u64> {
-    if before.occurrences == after.occurrences {
-        return std::collections::HashSet::new();
-    }
-    let before_worlds: std::collections::HashMap<u64, solidcraft_doc::Mat> =
-        before.occurrences.iter().zip(joints::occurrence_worlds(before)).map(|(o, w)| (o.id, w)).collect();
-    let after_worlds: std::collections::HashMap<u64, solidcraft_doc::Mat> =
-        after.occurrences.iter().zip(joints::occurrence_worlds(after)).map(|(o, w)| (o.id, w)).collect();
+fn occurrence_world_map(doc: &Document) -> std::collections::HashMap<u64, solidcraft_doc::Mat> {
+    doc.occurrences.iter().zip(joints::occurrence_worlds(doc)).map(|(o, w)| (o.id, w)).collect()
+}
+
+fn moved_occurrences_from_worlds(
+    before_worlds: &std::collections::HashMap<u64, solidcraft_doc::Mat>,
+    after: &Document,
+) -> std::collections::HashSet<u64> {
+    let after_worlds = occurrence_world_map(after);
     let mut moved = std::collections::HashSet::new();
     for (id, w_after) in &after_worlds {
         if before_worlds.get(id) != Some(w_after) {
@@ -565,6 +565,14 @@ fn moved_occurrence_set(before: &Document, after: &Document) -> std::collections
         }
     }
     moved
+}
+
+/// Occurrence ids whose world placement changed between `before` and `after`.
+fn moved_occurrence_set(before: &Document, after: &Document) -> std::collections::HashSet<u64> {
+    if before.occurrences == after.occurrences {
+        return std::collections::HashSet::new();
+    }
+    moved_occurrences_from_worlds(&occurrence_world_map(before), after)
 }
 
 /// Like [`recoupled`], but skips cam links that already have a valid table and whose referenced
@@ -4290,10 +4298,20 @@ pub fn reach_preview(
     let changed = recoupled_for(doc, st, &std::collections::HashSet::new());
     set_recoupled(doc, changed);
     let sol = joints::solve_holding_with_analysis(doc, st, &joints::Held::new(), joints::Analysis::Placement);
+    let has_cams = doc.assembly.links.iter().any(|l| matches!(l.coupling, Some(joints::Coupling::Cam(_))));
+    let before_worlds = has_cams.then(|| occurrence_world_map(doc));
     if !sol.world.is_empty() {
         doc.apply_joint_solution(&sol);
     }
     follow_mirrors_in_pose(doc, st);
+    // The next frame reads the cams of the parts this one moved from where they are now.
+    if let Some(before_worlds) = before_worlds {
+        let moved = moved_occurrences_from_worlds(&before_worlds, doc);
+        if !moved.is_empty() {
+            let changed = recoupled_for(doc, st, &moved);
+            set_recoupled(doc, changed);
+        }
+    }
     reached
 }
 
